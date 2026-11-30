@@ -111,6 +111,11 @@ export default defineConfig({
 							autogenerate: { directory: 'lezioni/cisco' },
 							collapsed: true,
 						},
+						{
+							label: 'Laboratorio II - HSRP',
+							autogenerate: { directory: 'lezioni/hsrp' },
+							collapsed: true,
+						},
 					]
 				},
 			],

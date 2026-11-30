@@ -1,0 +1,139 @@
+---
+title: Funzionamento di HSRP
+description: Laboratorio II - Cos'è HSRP, come funziona e quali sono i suoi stati e timer
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import { default as Callout } from "/src/components/Callout.astro";
+
+Nelle pagine di Laboratorio I il **default gateway** di ogni VLAN è un singolo router. Se quel router si guasta, tutti gli host della VLAN restano senza uscita verso le altre reti: il router è un **single point of failure**.
+
+**HSRP** (*Hot Standby Router Protocol*) è un protocollo **proprietario Cisco** che risolve il problema. Due o più router condividono un **indirizzo IP virtuale** che gli host usano come default gateway. Un solo router per volta risponde a quell'indirizzo; se si guasta, un altro router prende il suo posto **senza che gli host debbano cambiare configurazione**.
+
+<Aside type="note">
+Gli equivalenti standard o di altri produttori sono **VRRP** (standard IETF, RFC 5798) e **GLBP** (proprietario Cisco, con bilanciamento del carico). Il concetto di base è lo stesso.
+</Aside>
+
+## Idea di base
+
+I router che partecipano ad HSRP formano un **gruppo** (*standby group*) e si presentano agli host come un **router virtuale** unico, con:
+
+- un **indirizzo IP virtuale**, usato come default gateway dagli host;
+- un **indirizzo MAC virtuale**, restituito agli host nelle risposte ARP.
+
+<Callout icon="information" title="Scenario di esempio">
+
+| Dispositivo        | Interfaccia | Indirizzo IP       |
+|--------------------|-------------|--------------------|
+| R1                 | `Gi0/0`     | 192.168.10.2/24    |
+| R2                 | `Gi0/0`     | 192.168.10.3/24    |
+| **Router virtuale**| —           | **192.168.10.1**   |
+| PC                 | —           | 192.168.10.10/24, gateway `192.168.10.1` |
+
+</Callout>
+
+Gli host conoscono solo `192.168.10.1`. Non sanno quale router fisico risponda davvero.
+
+## Ruoli dei router
+
+Nel gruppo i router assumono ruoli diversi:
+
+| Ruolo       | Funzione                                                                                   |
+|-------------|--------------------------------------------------------------------------------------------|
+| **Active**  | Risponde all'IP e al MAC virtuali e **inoltra** il traffico degli host. Ne esiste uno solo. |
+| **Standby** | Router di riserva. Controlla l'Active e subentra se smette di rispondere. Ne esiste uno solo. |
+| **Listen**  | Altri router del gruppo: conoscono l'IP virtuale ma non sono né Active né Standby.         |
+
+## Elezione dell'Active router
+
+L'Active e lo Standby vengono eletti in base a:
+
+1. la **priorità** più alta (da 0 a 255, **default 100**);
+2. a parità di priorità, l'**indirizzo IP più alto** sull'interfaccia del gruppo.
+
+<Aside type="caution" title="Attenzione">
+Il router che si accende per primo diventa Active, anche con priorità più bassa. Un router con priorità maggiore che si accende dopo **non** prende il ruolo, a meno che non sia attivato il **preempt**. Lo vediamo nella pagina di configurazione.
+</Aside>
+
+## Messaggi Hello e timer
+
+I router si scambiano messaggi **Hello** per sapere chi è vivo:
+
+| Parametro        | Valore predefinito | Significato                                                        |
+|------------------|--------------------|--------------------------------------------------------------------|
+| **Hello time**   | 3 secondi          | Ogni quanto l'Active e lo Standby inviano un Hello                 |
+| **Hold time**    | 10 secondi         | Dopo quanto tempo senza Hello un router viene considerato guasto   |
+
+Se lo Standby non riceve Hello dall'Active per tutto l'hold time, si **proclama Active** ed è eletto un nuovo Standby tra i router rimasti.
+
+<Aside type="tip">
+Con i timer predefiniti il failover richiede circa **10 secondi**. Si possono ridurre fino ai millisecondi, ma timer troppo bassi rischiano falsi allarmi su reti congestionate.
+</Aside>
+
+## Stati di un router HSRP
+
+| Stato       | Descrizione                                                                  |
+|-------------|------------------------------------------------------------------------------|
+| **Initial** | Stato di partenza: HSRP non è ancora in esecuzione (es. interfaccia appena attivata). |
+| **Learn**   | Il router non conosce ancora l'IP virtuale e attende un Hello dall'Active.   |
+| **Listen**  | Conosce l'IP virtuale, ma non è né Active né Standby.                        |
+| **Speak**   | Partecipa all'elezione inviando Hello.                                       |
+| **Standby** | Candidato a diventare Active.                                                |
+| **Active**  | Inoltra i pacchetti inviati all'indirizzo virtuale.                          |
+
+## Indirizzi usati da HSRP
+
+I messaggi Hello viaggiano in **multicast** su **UDP porta 1985**.
+
+| Versione    | Multicast     | MAC virtuale                | Gruppi        |
+|-------------|---------------|-----------------------------|---------------|
+| **HSRPv1**  | `224.0.0.2`   | `0000.0C07.ACxx`            | 0 – 255       |
+| **HSRPv2**  | `224.0.0.102` | `0000.0C9F.Fxxx`            | 0 – 4095      |
+
+Nel MAC virtuale la parte finale (`xx` o `xxx`) è il **numero del gruppo** in esadecimale. Ad esempio, il gruppo 1 in HSRPv1 usa `0000.0C07.AC01`.
+
+<Aside type="note">
+HSRPv2 supporta anche IPv6 e timer in millisecondi. Le due versioni **non sono compatibili** tra loro: i router di uno stesso gruppo devono usare la stessa versione.
+</Aside>
+
+## Cosa succede durante un guasto
+
+<Callout icon="information" title="Sequenza di failover">
+
+1. R1 è Active e inoltra il traffico verso `192.168.10.1`. R2 è Standby.
+2. R1 si guasta (o il suo cavo si scollega) e smette di inviare Hello.
+3. R2 non riceve Hello per l'hold time (10 s).
+4. R2 diventa **Active** e assume IP e MAC virtuali.
+5. Gli host continuano a usare `192.168.10.1` e la **stessa voce ARP**: per loro non cambia nulla.
+
+</Callout>
+
+Quando R2 diventa Active, invia una risposta ARP gratuita in modo che lo switch aggiorni la propria tabella MAC e invii il traffico verso la porta di R2.
+
+## Funzioni aggiuntive
+
+| Funzione              | Descrizione                                                                                       |
+|-----------------------|---------------------------------------------------------------------------------------------------|
+| **Preempt**           | Permette a un router con priorità più alta di riprendersi il ruolo di Active.                     |
+| **Interface tracking**| Riduce la priorità se un'interfaccia (es. quella verso Internet) va giù, causando il failover.    |
+| **Autenticazione**    | Impedisce che router non autorizzati entrino nel gruppo (testo semplice o MD5).                   |
+| **Gruppi multipli**   | Più gruppi sulla stessa interfaccia permettono il **bilanciamento del carico** per VLAN.          |
+
+Queste funzioni sono configurate nelle pagine successive.
+
+## Vantaggi e limiti
+
+| Vantaggi                                              | Limiti                                                                  |
+|-------------------------------------------------------|-------------------------------------------------------------------------|
+| Gateway ridondante e trasparente per gli host         | Un solo router per gruppo inoltra il traffico: l'altro resta inattivo   |
+| Nessuna modifica agli host in caso di guasto          | Protocollo proprietario Cisco                                           |
+| Semplice da configurare                               | Il failover non è istantaneo (circa 10 s con i timer predefiniti)       |
+
+## Domande di verifica
+
+1. Perché gli host usano un IP virtuale e non l'indirizzo reale di un router?
+2. Quale router diventa Active se R1 ha priorità 100 e R2 ha priorità 110, ma R1 si accende per primo e il preempt non è attivo?
+3. Dopo quanto tempo, con i timer predefiniti, lo Standby si accorge che l'Active è guasto?
+4. Qual è il MAC virtuale del gruppo 10 in HSRPv1? (Suggerimento: 10 in esadecimale è `0A`.)
+
+Prosegui con la pagina successiva: [Configurazione di HSRP](/lezioni/hsrp/02-configurazione-hsrp/).

@@ -1,0 +1,207 @@
+---
+title: Configurazione di HSRP
+description: Laboratorio II - Configurazione base di HSRP su due router Cisco con priorità, preempt e verifica
+---
+
+import { Steps } from '@six-tech/starlight-theme-six/components';
+import { Aside } from "@astrojs/starlight/components";
+import { default as Callout } from "/src/components/Callout.astro";
+
+In questa pagina si configura HSRP tra **due router** collegati alla stessa LAN, in modo che gli host usino un gateway virtuale ridondato. Per la teoria vedi [Funzionamento di HSRP](/lezioni/hsrp/01-funzionamento-hsrp/).
+
+<Callout icon="information" title="Scenario di esempio">
+
+| Dispositivo         | Interfaccia | Indirizzo IP        | Priorità HSRP |
+|---------------------|-------------|---------------------|---------------|
+| R1                  | `Gi0/0`     | 192.168.10.2/24     | 110 (Active)  |
+| R2                  | `Gi0/0`     | 192.168.10.3/24     | 100 (Standby) |
+| **Gateway virtuale**| —           | **192.168.10.1**    | Gruppo 1      |
+| PC1                 | —           | 192.168.10.10/24    | gateway `192.168.10.1` |
+
+Entrambi i router sono collegati allo stesso switch e hanno un'altra interfaccia verso la rete esterna (`Gi0/1`).
+
+</Callout>
+
+## Prerequisiti
+
+- Due router Cisco collegati allo stesso switch (reale o Packet Tracer).
+- Gli host configurati con il **gateway virtuale** `192.168.10.1`, non con l'IP di un router reale.
+- Gli indirizzi IP reali delle interfacce dei due router nella stessa rete.
+
+## Procedura
+
+<Steps>
+
+### Assegnare gli indirizzi IP reali
+
+Prima di HSRP ogni router ha il proprio indirizzo sull'interfaccia verso la LAN.
+
+**R1:**
+
+```cisco
+R1> enable
+R1# configure terminal
+R1(config)# interface gigabitEthernet 0/0
+R1(config-if)# ip address 192.168.10.2 255.255.255.0
+R1(config-if)# no shutdown
+R1(config-if)# exit
+```
+
+**R2:**
+
+```cisco
+R2> enable
+R2# configure terminal
+R2(config)# interface gigabitEthernet 0/0
+R2(config-if)# ip address 192.168.10.3 255.255.255.0
+R2(config-if)# no shutdown
+R2(config-if)# exit
+```
+
+### Configurare HSRP su R1
+
+R1 deve diventare Active, quindi riceve priorità **110**. Con `preempt` riprende il ruolo di Active se si riavvia o torna disponibile.
+
+```cisco
+R1(config)# interface gigabitEthernet 0/0
+R1(config-if)# standby version 2
+R1(config-if)# standby 1 ip 192.168.10.1
+R1(config-if)# standby 1 priority 110
+R1(config-if)# standby 1 preempt
+R1(config-if)# exit
+```
+
+### Configurare HSRP su R2
+
+R2 mantiene la priorità predefinita (100). Il numero di gruppo e l'IP virtuale devono essere **identici** a quelli di R1.
+
+```cisco
+R2(config)# interface gigabitEthernet 0/0
+R2(config-if)# standby version 2
+R2(config-if)# standby 1 ip 192.168.10.1
+R2(config-if)# standby 1 preempt
+R2(config-if)# exit
+```
+
+<Aside type="caution" title="Attenzione">
+La versione HSRP, il numero di gruppo e l'IP virtuale devono coincidere su tutti i router. Se una versione è diversa, i router **non si vedono** e diventano entrambi Active, creando un conflitto di indirizzi.
+</Aside>
+
+### Verificare lo stato del gruppo
+
+Su R1 e su R2:
+
+```cisco
+R1# show standby brief
+```
+
+```text
+                     P indicates configured to preempt.
+                     |
+Interface   Grp  Pri P State   Active          Standby         Virtual IP
+Gi0/0       1    110 P Active  local           192.168.10.3    192.168.10.1
+```
+
+Su R2 lo stato deve essere **Standby**, con `Active` che indica `192.168.10.2`.
+
+Per il dettaglio completo:
+
+```cisco
+R1# show standby
+```
+
+Mostra versione, MAC virtuale, timer, priorità, preempt e numero di cambi di stato.
+
+### Impostare il gateway sugli host
+
+Su PC1 configura:
+
+- IP: `192.168.10.10`
+- Maschera: `255.255.255.0`
+- **Gateway: `192.168.10.1`**
+
+### Testare il failover
+
+Da PC1 avvia un ping continuo verso un host della rete esterna:
+
+```cisco
+C:\> ping -t 10.0.0.1
+```
+
+Poi **spegni R1** o scollega il suo cavo. Dopo qualche secondo (circa 10 con i timer predefiniti) i ping tornano a rispondere: R2 è diventato Active. Controlla su R2:
+
+```cisco
+R2# show standby brief
+```
+
+Lo stato deve essere **Active**. Quando riaccendi R1, grazie al `preempt` riprende il ruolo di Active.
+
+### Salvare la configurazione
+
+```cisco
+R1# copy running-config startup-config
+R2# copy running-config startup-config
+```
+
+</Steps>
+
+## Personalizzare i timer
+
+Per un failover più rapido si possono ridurre i timer. Vanno impostati **uguali** su tutti i router del gruppo.
+
+```cisco
+R1(config-if)# standby 1 timers 1 3
+```
+
+Questo imposta un hello di 1 secondo e un hold time di 3 secondi. Con HSRPv2 si possono usare anche i millisecondi:
+
+```cisco
+R1(config-if)# standby 1 timers msec 200 msec 750
+```
+
+## Autenticazione
+
+Per evitare che un router non autorizzato entri nel gruppo si configura una chiave:
+
+```cisco
+R1(config-if)# standby 1 authentication md5 key-string Segreto123
+```
+
+La stessa chiave va impostata su R2.
+
+<Aside type="tip">
+Il preempt può essere ritardato con `standby 1 preempt delay minimum 60`: il router attende 60 secondi prima di riprendersi il ruolo di Active, dando tempo alle tabelle di routing di stabilizzarsi.
+</Aside>
+
+## Comandi utili
+
+| Comando                                         | Funzione                                                  |
+|-------------------------------------------------|-----------------------------------------------------------|
+| `standby version 2`                             | Attiva HSRPv2 sull'interfaccia                            |
+| `standby <gruppo> ip <ip>`                      | Definisce l'IP virtuale e abilita HSRP                    |
+| `standby <gruppo> priority <0-255>`             | Imposta la priorità (default 100)                         |
+| `standby <gruppo> preempt`                      | Permette di riprendere il ruolo di Active                 |
+| `standby <gruppo> timers <hello> <hold>`        | Modifica i timer                                          |
+| `standby <gruppo> authentication md5 key-string <chiave>` | Autenticazione MD5                              |
+| `show standby`                                  | Stato dettagliato di HSRP                                 |
+| `show standby brief`                            | Riepilogo di gruppi, ruoli e IP virtuale                  |
+| `debug standby events`                          | Mostra in tempo reale i cambi di stato                    |
+
+## Problemi frequenti
+
+- **Entrambi i router sono Active:** non si vedono. Controlla versione, numero di gruppo, collegamento e che l'interfaccia sia `up`/`up`.
+- **R1 non riprende il ruolo di Active:** manca `standby 1 preempt` (non è attivo di default).
+- **Gli host non escono dopo il failover:** verifica che il gateway sugli host sia l'**IP virtuale** e non quello di un router reale.
+- **Il gruppo resta in stato `Init`:** l'interfaccia è spenta o senza indirizzo IP.
+- **Priorità uguali:** vince l'IP più alto sull'interfaccia, non necessariamente quello desiderato.
+
+## Esercizio
+
+1. Realizza lo scenario con R1, R2, uno switch e un PC.
+2. Configura HSRP con R1 Active (priorità 110) e R2 Standby.
+3. Verifica i ruoli con `show standby brief` su entrambi i router.
+4. Avvia un `ping -t` dal PC e spegni R1: misura quanti pacchetti vengono persi.
+5. Riduci i timer a `1 3` e ripeti la prova, confrontando il tempo di failover.
+6. Rimuovi `preempt` da R1, ripeti il guasto e osserva chi è Active dopo il ripristino.
+
+Prosegui con la pagina successiva: [Implementazione con VLAN e load balancing](/lezioni/hsrp/03-implementazione-hsrp/).
